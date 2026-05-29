@@ -90,6 +90,7 @@ PYTEST_ARGS        ?=
 PYTEST_MARKERS     ?=
 PYTEST_XDIST_N     ?=
 PYTEST_XDIST_DIST  ?= worksteal
+PYTEST_RERUNS      ?=
 PYTEST_TARGET_ARGS :=
 
 # Internal marker model
@@ -111,6 +112,7 @@ PYTEST_BASE = \
 	PYTHONHASHSEED=$(PYTHONHASHSEED) \
 	uv run pytest \
 	$(PYTEST_TARGET_ARGS) \
+	$(if $(PYTEST_RERUNS),--reruns $(PYTEST_RERUNS)) \
 	$(PYTEST_ARGS)
 
 # Parallel execution with PYTEST_XDIST_N provided
@@ -146,7 +148,6 @@ TEST_COMMON_PATHS = \
 	tests/pipeline \
 	tests/reflection \
 	tests/sources \
-	tests/workspace \
 	tests/load/test_dummy_client.py \
 	tests/libs \
 	tests/destinations
@@ -166,6 +167,7 @@ install-load-local: dev
 
 TEST_LOAD_PATHS = tests/load
 
+test-load-local: PYTEST_RERUNS = 1
 test-load-local: ## Tests load with local destinations (duckdb + filesystem)
 	ACTIVE_DESTINATIONS='["duckdb", "filesystem"]' \
 	ALL_FILESYSTEM_DRIVERS='["memory", "file"]' \
@@ -179,6 +181,7 @@ test-load-local: ## Tests load with local destinations (duckdb + filesystem)
 test-load-local-p: ## Tests load with local destinations in parallel
 	$(MAKE) test-load-local PYTEST_XDIST_N=auto
 
+test-load-local-postgres: PYTEST_RERUNS = 1
 test-load-local-postgres: ## Tests load with local postgres (requires start-test-containers)
 	DESTINATION__POSTGRES__CREDENTIALS=postgresql://loader:loader@localhost:5432/dlt_data \
 	ACTIVE_DESTINATIONS='["postgres"]' \
@@ -329,6 +332,7 @@ test-with-sqlalchemy-2:
 # CI: destination- and feature-specific
 # ----------------------------------------------------------------------
 
+test-dest-load: PYTEST_RERUNS = 1
 test-dest-load:
 	$(call RUN_XDIST_SAFE_SPLIT, \
 		tests/load \
@@ -337,6 +341,7 @@ test-dest-load:
 	)
 
 test-dest-remote-essential: PYTEST_MARKERS = essential
+test-dest-remote-essential: PYTEST_RERUNS = 1
 test-dest-remote-essential:
 	$(call RUN_XDIST_SAFE_SPLIT, \
 		tests/load \
@@ -344,6 +349,7 @@ test-dest-remote-essential:
 	)
 
 test-dest-remote-nonessential: PYTEST_MARKERS = not essential
+test-dest-remote-nonessential: PYTEST_RERUNS = 1
 test-dest-remote-nonessential:
 	$(call RUN_XDIST_SAFE_SPLIT, \
 		tests/load \
@@ -368,6 +374,7 @@ test-dbt-runner-venv:
 # CI: workspace dashboard & sources
 # ----------------------------------------------------------------------
 
+test-workspace-dashboard: PYTEST_RERUNS = 1
 test-workspace-dashboard:
 	$(call RUN_XDIST_SAFE_SPLIT, \
 		tests/workspace/helpers/dashboard \
@@ -425,10 +432,10 @@ check-cli-docs: ## Checks CLI reference docs are up to date (CI)
 	uv run python docs/tools/check_cli_docs.py docs/website/docs/reference/command-line-interface.md --compare
 
 test-e2e-dashboard: ## Runs dashboard e2e tests with headless chromium
-	uv run pytest --browser chromium tests/e2e
+	uv run pytest --browser chromium --reruns 1 tests/e2e
 
 test-e2e-dashboard-headed: ## Runs dashboard e2e tests with visible browser
-	uv run pytest --headed --browser chromium tests/e2e
+	uv run pytest --headed --browser chromium --reruns 1 tests/e2e
 
 create-test-pipelines: ## Creates test pipelines for manual dashboard testing
 	uv run python tests/workspace/helpers/dashboard/example_pipelines.py

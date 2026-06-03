@@ -246,6 +246,7 @@ dev = [
     "pytest-order>=1.0.0",
     "pytest-cases>=3.8.6",
     "pytest-forked>=1.3.0",
+    "tomli>=2.0.1,<3",
     "types-PyYAML>=6.0.7",
     "types-cachetools>=4.2.9",
     "types-protobuf>=3.19.8",
@@ -392,6 +393,7 @@ exclude = [
     "docs/website/.dlt-repo",
     "tests/reflection/module_cases/syntax_error.py",
     "docs/website/docs/general-usage/transformations/transformation-snippets.py",
+    "docs/education/**/*nbqa_ipynb.py",  # nbqa temp files while lint-notebooks runs in parallel
 ]
 
 [tool.ruff.lint]
@@ -421,6 +423,39 @@ ignore = [
 [tool.black]
 line-length = 100
 preview = true
+
+[tool.dlt.prepush.fingerprints.lint]
+paths = ["dlt", "tests", "tools", "docs"]
+globs = ["*.py", "*.md", "*.ipynb"]
+files = [
+    "pyproject.toml",
+    "uv.lock",
+    "docs/pyproject.toml",
+    "docs/uv.lock",
+    "docs/docs_tools/snippets/lint_setup/template.py",
+    "docs/docs_tools/snippets/lint_setup/mypy.ini",
+]
+
+[tool.dlt.prepush.fingerprints.test_common_p]
+paths = [
+    "dlt",
+    "tests/common",
+    "tests/normalize",
+    "tests/extract",
+    "tests/pipeline",
+    "tests/reflection",
+    "tests/sources",
+    "tests/workspace",
+    "tests/libs",
+    "tests/destinations",
+]
+globs = ["*.py"]
+files = [
+    "pyproject.toml",
+    "uv.lock",
+    "tests/conftest.py",
+    "tests/load/test_dummy_client.py",
+]
 
 [tool.isort]
 color_output = true

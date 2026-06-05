@@ -131,6 +131,21 @@ class AwsCredentials(AwsCredentialsWithoutDefaults, CredentialsWithDefault):
             )
         return super().to_session_credentials()
 
+    def to_s3fs_credentials(self) -> Dict[str, Optional[str]]:
+        """Omit static key/secret/token when underlying provider is refreshable
+        so s3fs uses its own aiobotocore default chain and rotates the token."""
+        creds = super().to_s3fs_credentials()
+        if self.has_default_credentials():
+            try:
+                from botocore.credentials import RefreshableCredentials
+
+                if isinstance(self.default_credentials().get_credentials(), RefreshableCredentials):
+                    for k in ("key", "secret", "token"):
+                        creds.pop(k, None)
+            except ImportError:
+                pass
+        return creds
+
     def to_sts_credentials(self) -> Dict[str, str]:
         """Return session credentials with a session token, generating one via STS if needed."""
         sess_creds = self.to_session_credentials()

@@ -1,8 +1,9 @@
 import tempfile
 import pathlib
-from typing import Any, Sequence, Callable, TypedDict, Optional
+from typing import Any, Sequence, Callable, TypedDict, Optional, Union
 
 import pytest
+import sqlglot
 import sqlglot.expressions as sge
 
 import dlt
@@ -13,7 +14,7 @@ from dlt.dataset._join import (
     _to_join_ref,
 )
 from dlt.dataset.relation import TJoinType
-from tests.dataset.utils import TLoadsFixture
+from tests.dataset.utils import TCrossDs3Fixture, TCrossDsFixture, TLoadsFixture
 
 
 class _ColumnRef(TypedDict):
@@ -203,13 +204,12 @@ def test_build_join_condition_rejects_empty_pairs() -> None:
 
 def test_resolve_reference_chain_rejects_self_join(dataset_with_loads: TLoadsFixture) -> None:
     dataset, _, _ = dataset_with_loads
-    with pytest.raises(ValueError, match="Cannot join a table to itself"):
+    with pytest.raises(ValueError, match="to itself"):
         _resolve_reference_chain(dataset.schema, "users", "users")
 
 
 @pytest.mark.parametrize("dataset_with_loads", ["with_root_key"], indirect=True)
-def test_join_rejects_cross_dataset(dataset_with_loads: TLoadsFixture) -> None:
-    """Test that joining relations from different datasets raises an error."""
+def test_join_rejects_different_physical_destination(dataset_with_loads: TLoadsFixture) -> None:
     dataset, _, _ = dataset_with_loads
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -227,12 +227,73 @@ def test_join_rejects_cross_dataset(dataset_with_loads: TLoadsFixture) -> None:
         pipeline.run([other_data])
         other_dataset = pipeline.dataset()
 
-        # Try to join with a relation from the other dataset
         rel = dataset.table("users")
         other_rel = other_dataset.table("other_data")
 
-        with pytest.raises(ValueError, match="different datasets"):
-            rel.join(other_rel)
+        with pytest.raises(ValueError, match="different physical destinations"):
+            rel.join(other_rel, on="users._dlt_id = other_data._dlt_id")
+
+
+def test_join_rejects_same_name_on_different_physical_destinations() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        shared_dataset_name = "same_name_diff_dest"
+
+        pipeline_a = dlt.pipeline(
+            pipeline_name="same_name_diff_dest_a",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=dlt.destinations.duckdb(str(tmp_path / "a.duckdb")),
+            dataset_name=shared_dataset_name,
+        )
+        pipeline_a.run([{"id": 1}], table_name="users")
+
+        pipeline_b = dlt.pipeline(
+            pipeline_name="same_name_diff_dest_b",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=dlt.destinations.duckdb(str(tmp_path / "b.duckdb")),
+            dataset_name=shared_dataset_name,
+        )
+        pipeline_b.run([{"oid": 10}], table_name="orders")
+
+        ds_a = pipeline_a.dataset()
+        ds_b = pipeline_b.dataset()
+        assert ds_a.dataset_name == ds_b.dataset_name
+        assert not ds_a.is_same_physical_destination(ds_b)
+
+        with pytest.raises(ValueError, match="different physical destinations") as exc_info:
+            ds_a.table("users").join(ds_b.table("orders"), on="users.id = orders.user_id")
+
+        assert "a.duckdb" in str(exc_info.value)
+        assert "b.duckdb" in str(exc_info.value)
+
+
+def test_join_rejects_cross_dataset_on_filesystem() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        destination = dlt.destinations.filesystem(str(tmp_path / "data"))
+
+        pipeline_a = dlt.pipeline(
+            pipeline_name="fs_cross_ds_a",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=destination,
+            dataset_name="fs_crm",
+        )
+        pipeline_a.run([{"id": 1, "name": "Alice"}], table_name="users")
+
+        pipeline_b = dlt.pipeline(
+            pipeline_name="fs_cross_ds_b",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=destination,
+            dataset_name="fs_inv",
+        )
+        pipeline_b.run([{"order_id": 10, "user_id": 1}], table_name="orders")
+
+        ds_a = pipeline_a.dataset()
+        ds_b = pipeline_b.dataset()
+        assert ds_a.is_same_physical_destination(ds_b)
+
+        with pytest.raises(ValueError, match="not supported on the `filesystem` destination"):
+            ds_a.table("users").join(ds_b.table("orders"), on="users.id = orders.user_id")
 
 
 @pytest.mark.parametrize(
@@ -300,7 +361,7 @@ def test_resolve_reference_chain_rejects_unrelated_tables(
         pytest.param(
             lambda ds: ds.table("users"),
             "users",
-            "Cannot join a table to itself",
+            "to itself",
             id="self-join",
         ),
         pytest.param(
@@ -312,7 +373,7 @@ def test_resolve_reference_chain_rejects_unrelated_tables(
         pytest.param(
             lambda ds: ds.table("users"),
             123,
-            "`other` must be a table name or a base table relation",
+            "`other` must be a table name or a `dlt.Relation`, got `int`",
             id="invalid-other-type",
         ),
         pytest.param(
@@ -438,6 +499,91 @@ def test_join_projection_prefix_rejects_colliding_alias(
 
     with pytest.raises(ValueError, match="conflict with existing columns"):
         joined.join("users__orders__items", alias="shared")
+
+
+@pytest.mark.parametrize(
+    "build_join",
+    [
+        pytest.param(lambda ds: ds.table("products").join("categories"), id="magic"),
+        pytest.param(
+            lambda ds: ds.table("products").join(
+                "categories", on="products.category_id = categories.id"
+            ),
+            id="explicit-on",
+        ),
+    ],
+)
+def test_join_does_not_project_incomplete_target_columns(
+    dataset_with_incomplete_join_target: dlt.Dataset,
+    build_join: Callable[[dlt.Dataset], dlt.Relation],
+) -> None:
+    relation = build_join(dataset_with_incomplete_join_target)
+    assert "categories__phantom_field" not in relation.columns_schema
+    rows = relation.fetchall()
+    assert rows is not None
+    assert len(rows) == 3
+
+
+_MAGIC_LIMIT_LEAKS_PAST_JOIN = pytest.mark.xfail(
+    reason=(
+        "magic join does not wrap a limited left relation as a derived table, so LIMIT is "
+        "rendered on the joined query instead of the limited left relation"
+    ),
+    strict=True,
+)
+
+
+@pytest.mark.parametrize(
+    "build_join,expected_product_ids",
+    [
+        pytest.param(
+            lambda ds: ds.table("categories").order_by("id").limit(1).join("products"),
+            [10, 12],
+            id="magic",
+            marks=_MAGIC_LIMIT_LEAKS_PAST_JOIN,
+        ),
+        pytest.param(
+            lambda ds: ds.table("categories")
+            .order_by("id")
+            .limit(1)
+            .join("products", on="categories.id = products.category_id"),
+            [10, 12],
+            id="explicit-on-limit",
+        ),
+        pytest.param(
+            lambda ds: ds.query("SELECT * FROM categories ORDER BY id LIMIT 1 OFFSET 1").join(
+                "products", on="categories.id = products.category_id"
+            ),
+            [11],
+            id="explicit-on-limit-offset",
+        ),
+    ],
+)
+def test_limit_then_join_applies_limit_before_join(
+    dataset_with_incomplete_join_target: dlt.Dataset,
+    build_join: Callable[[dlt.Dataset], dlt.Relation],
+    expected_product_ids: list[int],
+) -> None:
+    """`.limit(n)` must bound the left relation before joining, not cap the joined result."""
+    relation = build_join(dataset_with_incomplete_join_target)
+    df = relation.df()
+
+    assert len(df) == len(expected_product_ids)
+    assert sorted(df["products__id"]) == expected_product_ids
+
+
+def test_windowed_lhs_join_applies_window_before_join(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    numbered = ds.query(
+        "SELECT customer_id, name, ROW_NUMBER() OVER (ORDER BY name) AS rn FROM customers"
+    )
+    joined = numbered.join("orders", on="customers.customer_id = orders.customer_id")
+    df = joined.order_by("orders__order_id").df()
+
+    assert len(df) == 4
+    assert [int(x) for x in df["rn"]] == [1, 1, 2, 3]
 
 
 def test_join_rejects_empty_alias(dataset_with_loads: TLoadsFixture) -> None:
@@ -922,11 +1068,1085 @@ def test_join_columns_schema_resolves_with_name_mutating_normalizer(
     assert expected_right_aliases.issubset(schema_cols)
 
 
-def test_join_does_not_project_incomplete_target_columns(
-    dataset_with_incomplete_join_target: dlt.Dataset,
+def test_explicit_on_joins_relational_tables(
+    dataset_with_relational_tables: dlt.Dataset,
 ) -> None:
-    relation = dataset_with_incomplete_join_target.table("products").join("categories")
-    rows = relation.fetchall()
-    assert rows is not None
-    # 3 products inner-joined to 2 categories on category_id → 3 rows
-    assert len(rows) == 3
+    ds = dataset_with_relational_tables
+    joined = ds.table("customers").join("orders", on="customers.customer_id = orders.customer_id")
+    df = joined.df()
+    assert len(df) == 4
+    assert "orders__amount" in df.columns
+    assert list(df["orders__amount"]) == [50.0, 75.0, 200.0, 30.0]
+
+    with pytest.raises(ValueError, match="Unable to resolve reference chain"):
+        ds.table("customers").join("orders")
+
+
+def test_explicit_on_join_via_local_dotted_string(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    joined = ds.table("customers").join(
+        f"{ds.dataset_name}.orders", on="customers.customer_id = orders.customer_id"
+    )
+    assert not joined._foreign_schemas
+    df = joined.df()
+    assert len(df) == 4
+    assert "orders__amount" in df.columns
+    assert list(df["orders__amount"]) == [50.0, 75.0, 200.0, 30.0]
+
+
+def test_explicit_on_accepts_sqlglot_expression(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    on_expr = sge.EQ(
+        this=sge.Column(
+            table=sge.to_identifier("customers"),
+            this=sge.to_identifier("country_code"),
+        ),
+        expression=sge.Column(
+            table=sge.to_identifier("countries"),
+            this=sge.to_identifier("code"),
+        ),
+    )
+    joined = ds.table("customers").join("countries", on=on_expr)
+    df = joined.df()
+    assert len(df) == 3
+    assert list(df["countries__name"]) == ["Germany", "France", "Germany"]
+
+
+def test_explicit_on_non_eq_predicate(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    joined = ds.table("customers").join(
+        "orders",
+        on="customers.customer_id = orders.customer_id AND orders.amount > 50",
+    )
+    df = joined.df()
+    assert len(df) == 2
+    assert list(df["orders__amount"]) == [75.0, 200.0]
+
+
+def test_explicit_on_composite_key(
+    dataset_with_annotated_references: dlt.Dataset,
+) -> None:
+    ds = dataset_with_annotated_references
+    joined = ds.table("account_memberships").join(
+        "accounts",
+        on=(
+            "account_memberships.account_id = accounts.account_id "
+            "AND account_memberships.tenant_id = accounts.tenant_id"
+        ),
+    )
+    df = joined.order_by("accounts__name").df()
+
+    assert len(df) == 3
+    assert list(df["accounts__name"]) == ["Acme", "Globex", "Initech"]
+
+
+def test_explicit_on_left_join_keeps_unmatched_left_rows(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    joined = ds.table("countries").join(
+        "customers", kind="left", on="countries.code = customers.country_code"
+    )
+    df = joined.order_by("code").df()
+    assert len(df) == 4
+    assert list(df["code"]) == ["DE", "DE", "ES", "FR"]
+    assert list(df["customers__name"]) == ["Alice", "Charlie", None, "Bob"]
+    es_row = df[df["code"] == "ES"].iloc[0]
+    assert es_row["name"] == "Spain"
+    customers_cols = [c for c in df.columns if c.startswith("customers__")]
+    assert es_row[customers_cols].isna().all()
+
+
+def test_explicit_on_projection_prefix(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    joined = ds.table("customers").join(
+        "orders", on="customers.customer_id = orders.customer_id", alias="o"
+    )
+    selects = joined.sqlglot_expression.selects
+    right_aliases = {expr.output_name for expr in selects if expr.output_name.startswith("o__")}
+    assert right_aliases
+    expected = {f"o__{col}" for col in ds.schema.tables["orders"]["columns"].keys()}
+    assert right_aliases == expected
+
+
+def _order_by_sort_key(rel: dlt.Relation) -> sge.Column:
+    """Return the single ORDER BY sort-key column of a relation."""
+    order = rel.sqlglot_expression.args.get("order")
+    assert order is not None and len(order.expressions) == 1
+    sort_key = order.expressions[0].this
+    assert isinstance(sort_key, sge.Column)
+    return sort_key
+
+
+@pytest.mark.parametrize(
+    "build_join,order_column",
+    [
+        pytest.param(
+            lambda ds: ds.table("customers").join(
+                "orders", on="customers.customer_id = orders.customer_id"
+            ),
+            "orders__order_id",
+            id="default-prefix",
+        ),
+        pytest.param(
+            lambda ds: ds.table("customers").join(
+                "orders", on="customers.customer_id = orders.customer_id", alias="o"
+            ),
+            "o__order_id",
+            id="custom-alias",
+        ),
+    ],
+)
+def test_order_by_join_output_resolves_to_source_column(
+    dataset_with_relational_tables: dlt.Dataset,
+    build_join: Callable[[dlt.Dataset], dlt.Relation],
+    order_column: str,
+) -> None:
+    rel = build_join(dataset_with_relational_tables).order_by(order_column)
+    sort_key = _order_by_sort_key(rel)
+    assert sort_key.table == "orders"
+    assert sort_key.name == "order_id"
+
+
+def test_order_by_join_output_renders_resolvable_tsql(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    rel = (
+        dataset_with_relational_tables.table("customers")
+        .join("orders", on="customers.customer_id = orders.customer_id")
+        .order_by("orders__order_id")
+    )
+    order_by = sqlglot.transpile(rel.to_sql(), read="duckdb", write="tsql")[0].split("ORDER BY", 1)[
+        1
+    ]
+    assert "[orders__order_id]" not in order_by
+    assert "[orders].[order_id]" in order_by
+
+
+def test_explicit_on_projection_alias_collision_rejected(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    left = ds.query("SELECT customer_id, 1 AS orders__amount FROM customers")
+
+    with pytest.raises(ValueError, match="conflict with existing columns"):
+        left.join("orders", on="customers.customer_id = orders.customer_id")
+
+
+def test_explicit_on_with_filtered_lhs(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    german_customers = ds.table("customers").where("country_code", "eq", "DE")
+    joined = german_customers.join("orders", on="customers.customer_id = orders.customer_id")
+    df = joined.df()
+    assert len(df) == 3
+    assert list(df["name"]) == ["Alice", "Alice", "Charlie"]
+    assert list(df["orders__amount"]) == [50.0, 75.0, 30.0]
+
+
+def test_explicit_on_with_filtered_rhs(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    expensive_orders = ds.table("orders").where("amount", "gt", 50.0)
+    joined = ds.table("customers").join(
+        expensive_orders, on="customers.customer_id = orders.customer_id"
+    )
+    df = joined.df()
+    assert len(df) == 2
+    assert list(df["name"]) == ["Alice", "Bob"]
+    assert list(df["orders__amount"]) == [75.0, 200.0]
+
+
+def test_explicit_on_does_not_mutate_transformed_rhs(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    expensive_orders = ds.table("orders").where("amount", "gt", 50.0)
+    rhs_sql_before = expensive_orders.to_sql()
+    assert expensive_orders.sqlglot_expression.parent is None
+
+    joined = ds.table("customers").join(
+        expensive_orders, on="customers.customer_id = orders.customer_id"
+    )
+
+    # the join leaves the RHS relation untouched
+    assert expensive_orders.sqlglot_expression.parent is None
+    assert expensive_orders.to_sql() == rhs_sql_before
+
+    joined_again = ds.table("customers").join(
+        expensive_orders, on="customers.customer_id = orders.customer_id", alias="o2"
+    )
+    assert list(joined.df()["orders__amount"]) == [75.0, 200.0]
+    assert list(joined_again.df()["o2__amount"]) == [75.0, 200.0]
+
+
+def test_explicit_on_with_projected_lhs_preserves_left_projection(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    narrow_customers = ds.table("customers").select("customer_id", "name")
+    joined = narrow_customers.join("orders", on="customers.customer_id = orders.customer_id")
+    df = joined.df()
+    assert len(df) == 4
+    lhs_cols = {c for c in df.columns if not c.startswith("orders__")}
+    assert lhs_cols == {"customer_id", "name"}
+    assert "country_code" not in df.columns
+    assert "orders__amount" in df.columns
+    assert list(df["orders__amount"]) == [50.0, 75.0, 200.0, 30.0]
+
+
+def test_explicit_on_with_projected_rhs(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    narrow_orders = ds.table("orders").select("order_id", "customer_id")
+    joined = ds.table("customers").join(
+        narrow_orders, on="customers.customer_id = orders.customer_id"
+    )
+    df = joined.df()
+    assert len(df) == 4
+    rhs_cols = {c for c in df.columns if c.startswith("orders__")}
+    assert rhs_cols == {"orders__order_id", "orders__customer_id"}
+    assert "orders__amount" not in df.columns
+
+
+def test_explicit_on_with_aggregated_rhs(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    order_totals = ds.query(
+        "SELECT customer_id, SUM(amount) AS total_amount FROM orders GROUP BY customer_id"
+    )
+
+    joined = ds.table("customers").join(
+        order_totals,
+        on="customers.customer_id = orders.customer_id",
+        alias="order_totals",
+    )
+    df = joined.order_by("customer_id").df()
+
+    assert len(df) == 3
+    assert list(df["customer_id"]) == [1, 2, 3]
+    assert list(df["name"]) == ["Alice", "Bob", "Charlie"]
+    assert "order_totals__total_amount" in df.columns
+    assert list(df["order_totals__total_amount"]) == [125.0, 200.0, 30.0]
+    assert "order_totals__amount" not in df.columns
+
+
+@pytest.mark.parametrize(
+    "lhs_query,expected_ids,expected_totals,expected_names",
+    [
+        pytest.param(
+            "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id",
+            [1, 2, 3],
+            [125.0, 200.0, 30.0],
+            ["Alice", "Bob", "Charlie"],
+            id="group-by",
+        ),
+        pytest.param(
+            "SELECT customer_id, SUM(amount) AS total FROM orders "
+            "GROUP BY customer_id HAVING SUM(amount) > 40",
+            [1, 2],
+            [125.0, 200.0],
+            ["Alice", "Bob"],
+            id="group-by-having",
+        ),
+    ],
+)
+def test_explicit_on_with_aggregated_lhs(
+    dataset_with_relational_tables: dlt.Dataset,
+    lhs_query: str,
+    expected_ids: list[int],
+    expected_totals: list[float],
+    expected_names: list[str],
+) -> None:
+    ds = dataset_with_relational_tables
+    agg_lhs = ds.query(lhs_query)
+    joined = agg_lhs.join("customers", on="orders.customer_id = customers.customer_id").order_by(
+        "customer_id"
+    )
+    df = joined.df()
+
+    assert list(df["customer_id"]) == expected_ids
+    assert [float(x) for x in df["total"]] == expected_totals
+    assert list(df["customers__name"]) == expected_names
+    assert "amount" not in df.columns
+
+
+def test_explicit_on_with_distinct_lhs(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    distinct_codes = ds.query("SELECT DISTINCT country_code FROM customers")
+    joined = distinct_codes.join("countries", on="customers.country_code = countries.code")
+
+    outer = joined.sqlglot_expression
+    assert outer.args.get("distinct") is None
+    derived = outer.find(sge.Subquery)
+    assert derived is not None and derived.this.args.get("distinct") is not None
+
+    df = joined.order_by("country_code").df()
+    assert list(df["country_code"]) == ["DE", "FR"]
+    assert list(df["countries__name"]) == ["Germany", "France"]
+
+
+def test_explicit_on_with_aliased_query_relations(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    customers = ds.query("SELECT * FROM customers AS c")
+    orders = ds.query("SELECT * FROM orders AS o")
+
+    joined = customers.join(orders, on="c.customer_id = o.customer_id")
+    df = joined.order_by("o__order_id").df()
+
+    assert len(df) == 4
+    assert list(df["customer_id"]) == [1, 1, 2, 3]
+    assert list(df["name"]) == ["Alice", "Alice", "Bob", "Charlie"]
+    assert list(df["o__amount"]) == [50.0, 75.0, 200.0, 30.0]
+
+
+def test_explicit_on_with_constant_rhs_uses_subquery_fallback_qualifier(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    const = ds.query(
+        "SELECT 1 AS customer_id, 'x' AS tag"
+    )  # no FROM clause, no qualifier, falls back to subquery
+    joined = ds.table("customers").join(const, on="customers.customer_id = subquery.customer_id")
+
+    assert "subquery__tag" in joined.columns_schema
+    df = joined.df()
+    assert len(df) == 1
+    assert list(df["name"]) == ["Alice"]
+    assert list(df["subquery__tag"]) == ["x"]
+
+
+def test_explicit_on_rejects_empty_alias(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    with pytest.raises(ValueError, match="must be a non-empty string"):
+        ds.table("customers").join(
+            "orders", on="customers.customer_id = orders.customer_id", alias=""
+        )
+
+
+@pytest.mark.parametrize(
+    "build_join,expected_error",
+    [
+        pytest.param(
+            lambda ds: ds.table("employees").join(
+                "employees", on="employees.manager_id = employees.id", alias="mgr"
+            ),
+            "already names a source",
+            id="direct-base-self-join-rejected",
+        ),
+        pytest.param(
+            lambda ds: ds.query("SELECT * FROM employees AS e1").join(
+                "employees", on="e1.manager_id = employees.id", alias="mgr"
+            ),
+            None,
+            id="aliased-query-lhs-base-rhs",
+        ),
+        pytest.param(
+            lambda ds: ds.query("SELECT * FROM employees AS e1").join(
+                ds.query("SELECT * FROM employees AS e2"),
+                on="e1.manager_id = e2.id",
+                alias="mgr",
+            ),
+            None,
+            id="both-aliased-query",
+        ),
+        pytest.param(
+            lambda ds: ds.table("employees").join(
+                ds.query("SELECT * FROM employees AS mgr"),
+                on="employees.manager_id = mgr.id",
+            ),
+            None,
+            id="base-lhs-aliased-query-rhs",
+        ),
+    ],
+)
+def test_self_join_requires_distinct_qualifiers(
+    dataset_with_relational_tables: dlt.Dataset,
+    build_join: Callable[[dlt.Dataset], dlt.Relation],
+    expected_error: Optional[str],
+) -> None:
+    ds = dataset_with_relational_tables
+    if expected_error is not None:
+        with pytest.raises(ValueError, match=expected_error):
+            build_join(ds)
+        return
+
+    df = build_join(ds).df()
+    assert sorted(df["name"]) == ["Bob", "Carol"]
+    assert sorted(df["mgr__name"]) == ["Alice", "Alice"]
+
+
+@pytest.mark.parametrize(
+    "on,match",
+    [
+        pytest.param("", "non-empty SQL expression", id="empty"),
+        pytest.param("   ", "non-empty SQL expression", id="whitespace"),
+        pytest.param("customers.id = (((", "Cannot parse `on`", id="unparsable"),
+        pytest.param("SELECT 1", "must be an SQL boolean expression", id="select-string"),
+        pytest.param(
+            sqlglot.select("1"), "must be an SQL boolean expression", id="select-expression"
+        ),
+    ],
+)
+def test_explicit_on_rejects_invalid_on_expression(
+    dataset_with_relational_tables: dlt.Dataset,
+    on: Union[str, sge.Expression],
+    match: str,
+) -> None:
+    ds = dataset_with_relational_tables
+    with pytest.raises(ValueError, match=match):
+        ds.table("customers").join("orders", on=on)
+
+
+def test_explicit_on_rejects_unknown_kind(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+
+    with pytest.raises(ValueError, match="kind=outer"):
+        ds.table("customers").join(  # type: ignore[call-overload]
+            "orders",
+            kind="outer",
+            on="customers.customer_id = orders.customer_id",
+        )
+
+
+def test_explicit_on_rejects_unknown_dotted_string_dataset(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    with pytest.raises(ValueError, match="is not registered"):
+        ds.table("customers").join(
+            "unknown_ds.orders", on="customers.customer_id = orders.customer_id"
+        )
+
+
+def test_explicit_on_rejects_subquery_from_lhs(
+    dataset_with_relational_tables: dlt.Dataset,
+) -> None:
+    ds = dataset_with_relational_tables
+    derived = ds.query("SELECT * FROM (SELECT * FROM customers) AS sub")
+    with pytest.raises(ValueError, match="must have a base table"):
+        derived.join("orders", on="sub.customer_id = orders.customer_id")
+
+
+@pytest.mark.parametrize(
+    "name_normalizer_ref",
+    (
+        "tests.common.cases.normalizers.title_case",
+        "tests.common.cases.normalizers.sql_upper",
+        "tests.common.cases.normalizers.snake_no_x",
+    ),
+)
+def test_explicit_on_columns_schema_resolves_with_name_mutating_normalizer(
+    dataset_with_relational_tables: dlt.Dataset,
+    name_normalizer_ref: str,
+) -> None:
+    normalized_dataset = _dataset_with_name_normalizer(
+        dataset_with_relational_tables, name_normalizer_ref
+    )
+    naming = normalized_dataset.schema.naming
+    customers = naming.normalize_tables_path("customers")
+    orders = naming.normalize_tables_path("orders")
+    customer_id = naming.normalize_identifier("customer_id")
+
+    on_predicate = f'"{customers}"."{customer_id}" = "{orders}"."{customer_id}"'
+    joined = normalized_dataset.table(customers).join(orders, on=on_predicate)
+
+    schema_cols = set(joined.columns_schema.keys())
+    assert schema_cols
+    expected_right_aliases = {
+        f"{orders}__{column_name}"
+        for column_name in normalized_dataset.schema.tables[orders]["columns"].keys()
+    }
+    assert expected_right_aliases.issubset(schema_cols)
+
+
+def test_cross_dataset_join(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+    users = ds_crm.table("users")
+    purchases = ds_inv.table("purchases")
+
+    joined = users.join(purchases, on="users.id = purchases.user_id")
+
+    assert ds_inv.dataset_name in joined._foreign_schemas
+    assert ds_inv.dataset_name not in users._foreign_schemas
+    foreign_schemas = joined._foreign_schemas[ds_inv.dataset_name]
+    assert len(foreign_schemas) >= 1
+
+    df = joined.df()
+    assert len(df) == 3
+    assert "purchases__sku" in df.columns
+    assert "purchases__quantity" in df.columns
+    assert sorted(df["purchases__sku"]) == ["G-001", "W-001", "W-001"]
+
+
+def test_cross_dataset_join_accepts_sqlglot_expression(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+    on_expr = sge.EQ(
+        this=sge.Column(table=sge.to_identifier("users"), this=sge.to_identifier("id")),
+        expression=sge.Column(
+            table=sge.to_identifier("purchases"), this=sge.to_identifier("user_id")
+        ),
+    )
+    joined = ds_crm.table("users").join(ds_inv.table("purchases"), on=on_expr)
+
+    assert ds_inv.dataset_name in joined._foreign_schemas
+    df = joined.df()
+    assert len(df) == 3
+    assert sorted(df["purchases__sku"]) == ["G-001", "W-001", "W-001"]
+
+
+def test_cross_dataset_join_requires_on(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+    users = ds_crm.table("users")
+    purchases = ds_inv.table("purchases")
+
+    with pytest.raises(ValueError, match="`on` is required"):
+        users.join(purchases)
+
+
+_MATCHED = {
+    "purchases__purchase_id": [1, 2, 3],
+    "purchases__user_id": [1, 1, 2],
+    "purchases__sku": ["W-001", "G-001", "W-001"],
+    "purchases__quantity": [2, 1, 1],
+    "name": ["Alice", "Alice", "Bob"],
+}
+_MATCHED_PLUS_ORPHAN = {
+    "purchases__purchase_id": [1, 2, 3, 4],
+    "purchases__user_id": [1, 1, 2, 99],
+    "purchases__sku": ["W-001", "G-001", "W-001", "D-001"],
+    "purchases__quantity": [2, 1, 1, 5],
+    "name": ["Alice", "Alice", "Bob", None],  # orphan's matched user name is NULL
+}
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        pytest.param("inner", _MATCHED, id="inner"),
+        pytest.param("left", _MATCHED, id="left"),
+        pytest.param("right", _MATCHED_PLUS_ORPHAN, id="right"),
+        pytest.param("full", _MATCHED_PLUS_ORPHAN, id="full"),
+    ],
+)
+def test_cross_dataset_join_kind_parameter(
+    cross_dataset_duckdb: TCrossDsFixture,
+    kind: TJoinType,
+    expected: dict[str, list[Any]],
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+    users = ds_crm.table("users")
+    purchases = ds_inv.table("purchases")
+
+    joined = users.join(purchases, on="users.id = purchases.user_id", kind=kind)
+    df = joined.df()
+
+    for col, expected_values in expected.items():
+        assert list(df[col]) == expected_values, f"column `{col}` mismatch"
+
+
+def test_cross_dataset_join_to_sql_uses_each_dataset_name(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    joined = ds_crm.table("users").join(
+        ds_inv.table("purchases"),
+        on="users.id = purchases.user_id",
+    )
+    sql = joined.to_sql()
+
+    assert f'"{ds_crm.dataset_name}"."users"' in sql
+    assert f'"{ds_inv.dataset_name}"."purchases"' in sql
+    assert f'"{ds_inv.dataset_name}"."users"' not in sql
+    assert f'"{ds_crm.dataset_name}"."purchases"' not in sql
+
+
+def test_cross_dataset_join_with_transformed_rhs_preserves_foreign_dataset_binding(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+    users = ds_crm.table("users")
+    filtered_purchases = ds_inv.table("purchases").where("quantity", "gt", 1)
+
+    joined = users.join(filtered_purchases, on="users.id = purchases.user_id").order_by("id")
+    df = joined.df()
+
+    assert len(df) == 1
+    assert list(df["name"]) == ["Alice"]
+    assert list(df["purchases__purchase_id"]) == [1]
+    assert list(df["purchases__sku"]) == ["W-001"]
+    assert list(df["purchases__quantity"]) == [2]
+
+
+def test_cross_dataset_join_with_aggregated_rhs(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    purchase_totals = ds_inv.query(
+        "SELECT user_id, SUM(quantity) AS total_quantity FROM purchases GROUP BY user_id"
+    )
+    joined = ds_crm.table("users").join(
+        purchase_totals,
+        on="users.id = purchases.user_id",
+        alias="purchase_totals",
+    )
+    df = joined.order_by("id").df()
+
+    assert len(df) == 2
+    assert list(df["id"]) == [1, 2]
+    assert list(df["name"]) == ["Alice", "Bob"]
+    assert "purchase_totals__total_quantity" in df.columns
+    assert [int(x) for x in df["purchase_totals__total_quantity"]] == [3, 1]
+    assert "purchase_totals__quantity" not in df.columns
+
+
+def test_cross_dataset_join_with_cte_qualifies_body_but_not_alias(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    recent_purchases = ds_inv.query(
+        "WITH recent AS (SELECT * FROM purchases WHERE quantity > 1) SELECT * FROM recent"
+    )
+    joined = ds_crm.table("users").join(recent_purchases, on="users.id = recent.user_id")
+
+    table_qualifiers = {
+        (node.name, node.db or None) for node in joined.sqlglot_expression.find_all(sge.Table)
+    }
+    assert ("users", ds_crm.dataset_name) in table_qualifiers
+    assert ("purchases", ds_inv.dataset_name) in table_qualifiers
+    assert ("recent", None) in table_qualifiers
+
+    df = joined.order_by("id").df()
+    assert len(df) == 1
+    assert list(df["name"]) == ["Alice"]
+    assert list(df["recent__purchase_id"]) == [1]
+    assert list(df["recent__sku"]) == ["W-001"]
+    assert list(df["recent__quantity"]) == [2]
+
+
+def test_cross_dataset_join_with_same_table_names_keeps_sources_unambiguous(
+    same_named_cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_marketing = same_named_cross_dataset_duckdb
+    crm_users = ds_crm.query("SELECT * FROM users AS crm_users")
+    marketing_users = ds_marketing.table("users")
+
+    joined = crm_users.join(marketing_users, on="crm_users.id = users.id", alias="marketing")
+    df = joined.order_by("id").df()
+
+    assert len(df) == 2
+    assert list(df["id"]) == [1, 2]
+    assert list(df["name"]) == ["Alice", "Bob"]
+    assert list(df["marketing__segment"]) == ["pro", "free"]
+
+
+def test_cross_dataset_same_named_join_rejects_colliding_target(
+    same_named_cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_marketing = same_named_cross_dataset_duckdb
+    with pytest.raises(ValueError, match="already names a source"):
+        ds_crm.table("users").join(
+            ds_marketing.table("users"),
+            on="users.id = users.id",
+            alias="marketing",
+        )
+
+
+def test_cross_dataset_join_chain_three_tables(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    joined = (
+        ds_inv.table("purchases")
+        .join(ds_crm.table("users"), on="purchases.user_id = users.id")
+        .join("inventory_items", on="purchases.sku = inventory_items.sku")
+    )
+    df = joined.order_by("purchase_id").df()
+
+    assert len(df) == 3
+    assert "purchase_id" in df.columns
+    assert "users__name" in df.columns
+    assert "inventory_items__quantity" in df.columns
+    assert list(df["users__name"]) == ["Alice", "Alice", "Bob"]
+    assert list(df["inventory_items__quantity"]) == [50, 30, 50]
+
+
+def test_cross_dataset_join_chain_magic_then_cross(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    joined = (
+        ds_crm.table("users__orders")
+        .join("users")
+        .join(ds_inv.table("purchases"), on="users.id = purchases.user_id")
+    )
+    df = joined.df()
+
+    assert len(df) == 5
+    assert "order_id" in df.columns  # base, unprefixed
+    assert "users__name" in df.columns
+    assert "purchases__sku" in df.columns
+    assert sorted(df["users__name"]) == ["Alice", "Alice", "Alice", "Alice", "Bob"]
+    assert list(df["users__id"]) == list(df["purchases__user_id"])
+
+
+def test_cross_dataset_join_chain_magic_then_two_crossings(
+    three_way_cross_dataset_duckdb: TCrossDs3Fixture,
+) -> None:
+    ds_crm, ds_inv, ds_billing = three_way_cross_dataset_duckdb
+
+    joined = (
+        ds_crm.table("users__orders")
+        .join("users")
+        .join(ds_inv.table("purchases"), on="users.id = purchases.user_id")
+        .join(ds_billing.table("subscriptions"), on="users.id = subscriptions.user_id")
+    )
+    df = joined.df()
+
+    assert len(df) == 5
+    assert "order_id" in df.columns
+    assert "users__name" in df.columns
+    assert "purchases__sku" in df.columns
+    assert "subscriptions__plan" in df.columns
+    assert sorted(df["users__name"]) == ["Alice", "Alice", "Alice", "Alice", "Bob"]
+    assert sorted(df["subscriptions__plan"]) == [
+        "enterprise",
+        "enterprise",
+        "enterprise",
+        "enterprise",
+        "free",
+    ]
+    assert list(df["users__id"]) == list(df["purchases__user_id"])
+    assert list(df["users__id"]) == list(df["subscriptions__user_id"])
+
+
+def test_cross_dataset_join_then_foreign_dataset_local_hop_with_relation(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    joined = (
+        ds_crm.table("users")
+        .join(ds_inv.table("purchases"), on="users.id = purchases.user_id")
+        .join(ds_inv.table("inventory_items"), on="purchases.sku = inventory_items.sku")
+    )
+    df = joined.order_by("purchases__purchase_id").df()
+
+    assert len(df) == 3
+    assert list(df["purchases__purchase_id"]) == [1, 2, 3]
+    assert list(df["name"]) == ["Alice", "Alice", "Bob"]
+    assert list(df["purchases__sku"]) == ["W-001", "G-001", "W-001"]
+    assert list(df["inventory_items__quantity"]) == [50, 30, 50]
+
+
+def test_cross_dataset_join_via_dotted_string_qualifies_foreign_dataset(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    joined = ds_crm.table("users").join(
+        ds_inv.table("purchases"), on="users.id = purchases.user_id"
+    )
+    assert ds_inv.dataset_name in joined._foreign_schemas
+
+    chained = joined.join(
+        f"{ds_inv.dataset_name}.inventory_items",
+        on="purchases.sku = inventory_items.sku",
+    )
+    sql = chained.to_sql()
+
+    assert f'"{ds_inv.dataset_name}"."inventory_items"' in sql, sql
+    assert f'"{ds_crm.dataset_name}"."inventory_items"' not in sql, sql
+
+    df = chained.order_by("purchases__purchase_id").df()
+    assert list(df["purchases__purchase_id"]) == [1, 2, 3]
+    assert list(df["name"]) == ["Alice", "Alice", "Bob"]
+    assert list(df["purchases__sku"]) == ["W-001", "G-001", "W-001"]
+    assert list(df["inventory_items__quantity"]) == [50, 30, 50]
+
+
+def test_cross_dataset_join_chain_with_filtered_step(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    alice_purchases = ds_inv.table("purchases").where("user_id", "eq", 1)
+    joined = alice_purchases.join(ds_crm.table("users"), on="purchases.user_id = users.id").join(
+        "inventory_items", on="purchases.sku = inventory_items.sku"
+    )
+    df = joined.order_by("purchase_id").df()
+
+    assert len(df) == 2
+    assert list(df["purchase_id"]) == [1, 2]
+    assert list(df["users__name"]) == ["Alice", "Alice"]
+    assert list(df["inventory_items__quantity"]) == [50, 30]
+
+
+def test_cross_dataset_join_chain_does_not_mutate_sources(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    purchases = ds_inv.table("purchases")
+    users = ds_crm.table("users")
+    inventory_items = ds_inv.table("inventory_items")
+
+    purchases_sql = purchases.to_sql()
+    users_sql = users.to_sql()
+    inventory_items_sql = inventory_items.to_sql()
+
+    step1 = purchases.join(users, on="purchases.user_id = users.id")
+    step1_sql = step1.to_sql()
+
+    assert purchases.to_sql() == purchases_sql
+    assert users.to_sql() == users_sql
+    assert inventory_items.to_sql() == inventory_items_sql
+    assert step1.to_sql() == step1_sql
+    # check if rebuild of the first step is identical
+    assert purchases.join(users, on="purchases.user_id = users.id").to_sql() == step1_sql
+
+
+def test_cross_dataset_join_chain_columns_schema_matches_df(
+    three_way_cross_dataset_duckdb: TCrossDs3Fixture,
+) -> None:
+    ds_crm, ds_inv, ds_billing = three_way_cross_dataset_duckdb
+
+    joined = (
+        ds_inv.table("purchases")
+        .join(ds_crm.table("users"), on="purchases.user_id = users.id")
+        .join(ds_billing.table("subscriptions"), on="users.id = subscriptions.user_id")
+    )
+
+    schema_cols = set(joined.columns_schema.keys())
+    assert schema_cols, "columns_schema must not be empty"
+
+    df = joined.df()
+    df_cols = set(df.columns)
+
+    assert schema_cols == df_cols
+
+
+def test_cross_dataset_join_chain_four_tables(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    """Star-schema joined to three dimensions across two datasets"""
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    joined = (
+        ds_inv.table("purchases")
+        .join(ds_crm.table("users"), on="purchases.user_id = users.id")
+        .join("inventory_items", on="purchases.sku = inventory_items.sku")
+        .join("warehouses", on="inventory_items.warehouse_id = warehouses.warehouse_id")
+    )
+    df = joined.order_by("purchase_id").df()
+
+    assert len(df) == 3
+    assert "warehouses__city" in df.columns
+    assert list(df["warehouses__city"]) == ["Berlin", "Paris", "Berlin"]
+
+
+@pytest.mark.parametrize(
+    "alias,name_col,absent_name_col",
+    [
+        pytest.param(None, "users__name", "u__name", id="default-prefix"),
+        pytest.param("u", "u__name", "users__name", id="custom-alias"),
+    ],
+)
+def test_cross_dataset_join_chain_three_datasets(
+    three_way_cross_dataset_duckdb: TCrossDs3Fixture,
+    alias: Optional[str],
+    name_col: str,
+    absent_name_col: str,
+) -> None:
+    ds_crm, ds_inv, ds_billing = three_way_cross_dataset_duckdb
+
+    joined = (
+        ds_inv.table("purchases")
+        .join(ds_crm.table("users"), on="purchases.user_id = users.id", alias=alias)
+        .join(ds_billing.table("subscriptions"), on="users.id = subscriptions.user_id")
+    )
+    df = joined.order_by("purchase_id").df()
+
+    assert len(df) == 3
+    assert name_col in df.columns
+    assert absent_name_col not in df.columns
+    assert "subscriptions__plan" in df.columns
+    assert list(df[name_col]) == ["Alice", "Alice", "Bob"]
+    assert list(df["subscriptions__plan"]) == ["enterprise", "enterprise", "free"]
+
+
+def test_cross_dataset_join_chain_filter_on_later_colliding_column(
+    cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    ds_crm, ds_inv = cross_dataset_duckdb
+
+    high_value = ds_inv.table("purchases").where("quantity", "gt", 1)
+    joined = high_value.join(ds_crm.table("users"), on="purchases.user_id = users.id").join(
+        "inventory_items", on="purchases.sku = inventory_items.sku"
+    )
+
+    df = joined.order_by("purchase_id").df()
+    assert len(df) == 1
+    assert list(df["users__name"]) == ["Alice"]
+    assert list(df["inventory_items__quantity"]) == [50]
+
+
+def test_cross_dataset_chain_same_named_tables_disambiguated(
+    same_named_cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    """CRM and marketing both expose a `users` table."""
+    ds_crm, ds_marketing = same_named_cross_dataset_duckdb
+
+    marketing = ds_marketing.query("SELECT * FROM users AS mkt_users")
+    joined = (
+        ds_crm.table("users__orders")
+        .join("users")
+        .join(marketing, on="users.id = mkt_users.id", alias="marketing")
+    )
+    df = joined.order_by("order_id").df()
+
+    assert len(df) == 3
+    assert "users__name" in df.columns
+    assert "marketing__segment" in df.columns
+    assert list(df["users__name"]) == ["Alice", "Alice", "Bob"]
+    assert list(df["marketing__segment"]) == ["pro", "pro", "free"]
+
+
+@pytest.mark.parametrize(
+    "build_local_join,local_table,check_column,expected_values",
+    [
+        pytest.param(
+            lambda ds, rel: rel.join("users", on="orders.user_id = users.id"),
+            "users",
+            "users__name",
+            ["Alice", "Bob"],
+            id="bare-table-name",
+        ),
+        pytest.param(
+            lambda ds, rel: rel.join(f"{ds.dataset_name}.users", on="orders.user_id = users.id"),
+            "users",
+            "users__name",
+            ["Alice", "Bob"],
+            id="dataset-qualified-string",
+        ),
+        pytest.param(
+            lambda ds, rel: rel.join(
+                ds.query("SELECT * FROM users AS u"), on="orders.user_id = u.id"
+            ),
+            "users",
+            "u__name",
+            ["Alice", "Bob"],
+            id="aliased-local-query",
+        ),
+        pytest.param(
+            lambda ds, rel: rel.join("_dlt_loads", on="orders._dlt_load_id = _dlt_loads.load_id"),
+            "_dlt_loads",
+            "_dlt_loads__status",
+            [0, 0],
+            id="dlt-loads-system-table",
+        ),
+    ],
+)
+def test_cross_dataset_join_then_local_join_to_same_named_table(
+    build_local_join: Callable[[dlt.Dataset, dlt.Relation], dlt.Relation],
+    local_table: str,
+    check_column: str,
+    expected_values: list[Any],
+) -> None:
+    """A local join target shadowed by a same-named foreign table must bind to the local dataset."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        db_path = str(tmp_path / "shadowed.duckdb")
+
+        pipeline_crm = dlt.pipeline(
+            pipeline_name="shadowed_local_target_a",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=dlt.destinations.duckdb(db_path),
+            dataset_name="crm_data",
+        )
+        pipeline_crm.run(
+            [{"order_id": 1, "user_id": 1}, {"order_id": 2, "user_id": 2}],
+            table_name="orders",
+        )
+        pipeline_crm.run(
+            [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}],
+            table_name="users",
+        )
+
+        pipeline_mkt = dlt.pipeline(
+            pipeline_name="shadowed_local_target_b",
+            pipelines_dir=str(tmp_path / "pipelines_dir"),
+            destination=dlt.destinations.duckdb(db_path),
+            dataset_name="mkt_data",
+        )
+        pipeline_mkt.run(
+            [{"id": 1, "segment": "pro"}, {"id": 2, "segment": "free"}],
+            table_name="users",
+        )
+
+        ds_crm = pipeline_crm.dataset()
+        ds_mkt = pipeline_mkt.dataset()
+
+        foreign_joined = ds_crm.table("orders").join(
+            ds_mkt.query("SELECT * FROM users AS mkt_users"),
+            on="orders.user_id = mkt_users.id",
+            alias="marketing",
+        )
+        joined = build_local_join(ds_crm, foreign_joined)
+
+        sql = joined.to_sql()
+        assert f'"{ds_crm.dataset_name}"."{local_table}"' in sql, sql
+
+        df = joined.order_by("order_id").df()
+        assert list(df[check_column]) == expected_values
+        assert list(df["marketing__segment"]) == ["pro", "free"]
+
+
+def test_magic_join_after_cross_dataset_resolves_local_target(
+    same_named_cross_dataset_duckdb: TCrossDsFixture,
+) -> None:
+    """A magic join target shadowed by a same-named foreign table must bind to the local dataset."""
+    ds_crm, ds_marketing = same_named_cross_dataset_duckdb
+    marketing = ds_marketing.query("SELECT * FROM users AS mkt_users")
+
+    joined = (
+        ds_crm.table("users__orders")
+        .join(marketing, on="mkt_users.id = 1", alias="marketing", kind="left")
+        .join("users")
+    )
+    df = joined.order_by("order_id").df()
+
+    assert len(df) == 3
+    assert list(df["users__name"]) == ["Alice", "Alice", "Bob"]
+    assert list(df["marketing__segment"]) == ["pro", "pro", "pro"]

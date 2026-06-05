@@ -159,6 +159,12 @@ class Dataset:
         """Provide table names as completion suggestion in interactive environments."""
         return self.tables
 
+    def _is_same_dataset(self, other: dlt.Dataset) -> bool:
+        """Whether `other` represents the same logical dataset."""
+        # TODO currently only compares dataset name,
+        # once hardened, consider implementing __eq__ based on this method
+        return self.dataset_name == other.dataset_name
+
     @property
     def sqlglot_schema(self) -> SQLGlotSchema:
         """SQLGlot schema of the dataset derived from all dlt schemas."""
